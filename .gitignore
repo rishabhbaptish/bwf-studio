@@ -1,0 +1,15 @@
+# Supabase CLI local state (project link, pooler URL, versions) - machine-specific
+supabase/.temp/
+supabase/.branches/
+
+# Secrets - never commit. Higgsfield keys live in Supabase Edge Function secrets.
+.env
+.env.*
+*.local
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+node_modules/

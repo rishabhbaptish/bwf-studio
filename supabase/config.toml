@@ -1,0 +1,8 @@
+project_id = "seedance-studio"
+
+# Both functions check access themselves (login token / webhook token).
+[functions.api]
+verify_jwt = false
+
+[functions.hf-webhook]
+verify_jwt = false

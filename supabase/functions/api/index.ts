@@ -1,0 +1,261 @@
+// Main relay. The browser sends { action, ... } with the user's login token.
+// The Higgsfield key only ever lives here, as a Supabase secret.
+import { createClient } from "npm:@supabase/supabase-js@2.45.4";
+import { background, cors, HttpError, json } from "../_shared/http.ts";
+import {
+  fallbackEstimate,
+  type Media,
+  publicModels,
+  publishedPrice,
+  validate,
+  type Validated,
+  withMedia,
+} from "../_shared/models.ts";
+import { hf, refreshGeneration, TERMINAL } from "../_shared/hf.ts";
+
+const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
+const admin = createClient(SUPABASE_URL, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
+  auth: { persistSession: false },
+});
+const MAX_ACTIVE = Number(Deno.env.get("MAX_ACTIVE_JOBS") ?? 4);
+const PLACEHOLDER = "https://example.com/reference";
+
+type Profile = { id: string; role: string; active: boolean; monthly_budget_usd: number };
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+  try {
+    const token = req.headers.get("Authorization")?.replace(/^Bearer\s+/i, "");
+    if (!token) throw new HttpError(401, "Not signed in");
+    const { data: auth, error } = await admin.auth.getUser(token);
+    if (error || !auth.user) throw new HttpError(401, "Session expired, please sign in again");
+    const user = auth.user;
+
+    const { data: profile } = await admin.from("profiles").select("*").eq("id", user.id).single<Profile>();
+    if (!profile) throw new HttpError(403, "No profile for this account");
+    if (!profile.active) throw new HttpError(403, "Your account is disabled. Ask the admin.");
+
+    const body = await req.json().catch(() => ({}));
+    switch (body.action) {
+      case "me":
+        return json({ profile, spent: await monthSpend(user.id), ...publicModels() });
+      case "estimate":
+        return json(await estimate(body));
+      case "generate":
+        return json(await generate(user.id, profile, body));
+      case "refresh":
+        return json(await refresh(user.id, profile, body.ids));
+      case "cancel":
+        return json(await cancel(user.id, profile, body.id));
+      default:
+        throw new HttpError(400, "Unknown action");
+    }
+  } catch (e) {
+    const status = e instanceof HttpError ? e.status : 500;
+    if (status >= 500) console.error(e);
+    return json({ error: e instanceof Error ? e.message : String(e) }, status);
+  }
+});
+
+// ---------- cost ----------
+const estimateCache = new Map<string, { usd: number; exact: boolean }>();
+
+async function priceFor(v: Validated, body: Record<string, unknown>) {
+  const published = publishedPrice(v.model, v.resolution, v.duration, v.videoSeconds);
+  if (published !== null) return { usd: published, exact: true };
+  const endpoint = v.endpoint;
+  const fallback = fallbackEstimate(v.model, v.resolution, v.duration);
+  const key = endpoint + JSON.stringify(body);
+  const hit = estimateCache.get(key);
+  if (hit) return hit;
+  try {
+    const r = await hf(`estimate/${endpoint}`, { body });
+    const usd = Number(r.usd);
+    if (!Number.isFinite(usd)) throw new Error("no usd in estimate");
+    const out = { usd, exact: true };
+    estimateCache.set(key, out);
+    return out;
+  } catch (e) {
+    console.warn("estimate failed, using fallback rate:", e instanceof Error ? e.message : e);
+    return { usd: fallback, exact: false };
+  }
+}
+
+async function estimate(raw: Record<string, unknown>) {
+  // Estimates don't need real files, just the right number of placeholder URLs.
+  const m = { ...((raw.media ?? {}) as Media) };
+  if (raw.mode === "ref" && !m.images?.length && !m.videos?.length) m.images = ["x"];
+  if (raw.mode === "i2v") m.start_image = "x";
+  const v = validate({ ...raw, media: m, prompt: "estimate" });
+  const body = withMedia(v.mode, v.params, {
+    start_image: `${PLACEHOLDER}.jpg`,
+    end_image: v.media.end_image ? `${PLACEHOLDER}-end.jpg` : undefined,
+    images: (v.media.images ?? []).map((_, i) => `${PLACEHOLDER}-${i}.jpg`),
+    videos: (v.media.videos ?? []).map((_, i) => `${PLACEHOLDER}-${i}.mp4`),
+    audios: (v.media.audios ?? []).map((_, i) => `${PLACEHOLDER}-${i}.wav`),
+  });
+  return priceFor(v, body);
+}
+
+async function monthSpend(userId: string): Promise<number> {
+  const start = new Date();
+  start.setUTCDate(1);
+  start.setUTCHours(0, 0, 0, 0);
+  const { data } = await admin
+    .from("generations")
+    .select("est_cost_usd")
+    .eq("user_id", userId)
+    .gte("created_at", start.toISOString())
+    .not("status", "in", "(failed,nsfw,canceled)");
+  return Math.round((data ?? []).reduce((s, r) => s + Number(r.est_cost_usd), 0) * 100) / 100;
+}
+
+// ---------- generate ----------
+async function signRefs(userId: string, paths: string[]): Promise<string[]> {
+  if (!paths.length) return [];
+  for (const p of paths) {
+    if (!p.startsWith(`${userId}/`)) throw new HttpError(403, "You can only use your own uploads");
+  }
+  // 7 days: long enough for the job to sit in Higgsfield's queue.
+  const { data, error } = await admin.storage.from("refs").createSignedUrls(paths, 60 * 60 * 24 * 7);
+  if (error) throw error;
+  return data.map((d) => {
+    if (!d.signedUrl) throw new HttpError(400, `A reference file is missing (${d.path}). Remove it and re-add.`);
+    return d.signedUrl;
+  });
+}
+
+async function generate(userId: string, profile: Profile, raw: Record<string, unknown>) {
+  const v = validate(raw);
+
+  const { count } = await admin
+    .from("generations")
+    .select("id", { count: "exact", head: true })
+    .eq("user_id", userId)
+    .in("status", ["submitting", "queued", "in_progress"]);
+  if ((count ?? 0) >= MAX_ACTIVE) {
+    throw new HttpError(429, `You already have ${count} videos generating. Wait for one to finish.`);
+  }
+
+  const [start] = await signRefs(userId, v.media.start_image ? [v.media.start_image] : []);
+  const [end] = await signRefs(userId, v.media.end_image ? [v.media.end_image] : []);
+  const body = withMedia(v.mode, v.params, {
+    start_image: start,
+    end_image: end,
+    images: await signRefs(userId, v.media.images ?? []),
+    videos: await signRefs(userId, v.media.videos ?? []),
+    audios: await signRefs(userId, v.media.audios ?? []),
+  });
+
+  const price = await priceFor(v, body);
+  if (profile.role !== "admin") {
+    const spent = await monthSpend(userId);
+    const budget = Number(profile.monthly_budget_usd);
+    if (spent + price.usd > budget) {
+      throw new HttpError(
+        402,
+        `Monthly budget reached: $${spent.toFixed(2)} of $${budget.toFixed(2)} used, this video needs ~$${price.usd.toFixed(2)}. Ask the admin to raise it.`,
+      );
+    }
+  }
+
+  const { data: row, error } = await admin
+    .from("generations")
+    .insert({
+      user_id: userId,
+      model: v.model,
+      mode: v.mode,
+      endpoint: v.endpoint,
+      prompt: v.prompt || null,
+      params: v.params,
+      media: { ...v.media, video_seconds: v.videoSeconds },
+      est_cost_usd: price.usd,
+    })
+    .select()
+    .single();
+  if (error) throw error;
+
+  const hook = `${SUPABASE_URL}/functions/v1/hf-webhook?t=${encodeURIComponent(Deno.env.get("WEBHOOK_TOKEN") ?? "")}`;
+  try {
+    const res = await hf(`${v.endpoint}?hf_webhook=${encodeURIComponent(hook)}`, {
+      body,
+      headers: { "Idempotency-Key": row.id },
+    });
+    const { data: updated } = await admin
+      .from("generations")
+      .update({ hf_request_id: res.request_id, status: res.status ?? "queued", updated_at: new Date().toISOString() })
+      .eq("id", row.id)
+      .select()
+      .single();
+    return { generation: updated };
+  } catch (e) {
+    await admin
+      .from("generations")
+      .update({
+        status: "failed",
+        error: e instanceof Error ? e.message : String(e),
+        est_cost_usd: 0,
+        completed_at: new Date().toISOString(),
+      })
+      .eq("id", row.id);
+    throw e;
+  }
+}
+
+// ---------- refresh (polling fallback if a webhook is missed) ----------
+async function refresh(userId: string, profile: Profile, ids: unknown) {
+  if (!Array.isArray(ids) || !ids.length) return { generations: [] };
+  let q = admin.from("generations").select("*").in("id", ids.slice(0, 30).map(String));
+  if (profile.role !== "admin") q = q.eq("user_id", userId);
+  const { data: rows, error } = await q;
+  if (error) throw error;
+
+  const now = Date.now();
+  const out = await Promise.all(
+    (rows ?? []).map(async (g) => {
+      const age = now - new Date(g.updated_at).getTime();
+      if (g.status === "submitting" && !g.hf_request_id) {
+        if (now - new Date(g.created_at).getTime() < 5 * 60_000) return g;
+        const { data } = await admin.from("generations")
+          .update({ status: "failed", error: "Submission did not complete", est_cost_usd: 0 })
+          .eq("id", g.id).select().single();
+        return data;
+      }
+      const stuckCopy = g.status === "completed" && !g.storage_path && age > 2 * 60_000;
+      if ((!TERMINAL.includes(g.status) && age > 8_000) || stuckCopy) {
+        try {
+          const { row, copy } = await refreshGeneration(admin, g);
+          if (copy) background(copy);
+          return row;
+        } catch (e) {
+          console.error("refresh failed", g.id, e);
+        }
+      }
+      return g;
+    }),
+  );
+  return { generations: out };
+}
+
+async function cancel(userId: string, profile: Profile, id: unknown) {
+  const { data: g } = await admin.from("generations").select("*").eq("id", String(id)).single();
+  if (!g || (g.user_id !== userId && profile.role !== "admin")) throw new HttpError(404, "Not found");
+  if (g.status !== "queued") throw new HttpError(400, "Only videos still waiting in the queue can be cancelled");
+  try {
+    await hf(`requests/${g.hf_request_id}/cancel`, { method: "POST" });
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 400) {
+      throw new HttpError(400, "It already started rendering, so it can't be cancelled");
+    }
+    throw e;
+  }
+  const { data } = await admin.from("generations")
+    .update({
+      status: "canceled",
+      est_cost_usd: 0,
+      completed_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", g.id).select().single();
+  return { generation: data };
+}
