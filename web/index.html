@@ -111,6 +111,12 @@
   .tag { font-size: 11px; font-weight: 500; color: #d4d4d8; background: rgba(255,255,255,.12); backdrop-filter: blur(6px); border-radius: 6px; padding: 2px 7px; white-space: nowrap; }
   .tag.accent { background: var(--accent-soft); color: var(--accent); }
   .badge { position: absolute; top: 10px; left: 10px; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 7px; background: rgba(10,10,12,.62); backdrop-filter: blur(10px); display: inline-flex; align-items: center; gap: 6px; }
+  .badge svg { width: 12px; height: 12px; }
+  .badge.ok { color: var(--accent); }
+  .badge.warn { color: var(--warn); }
+  .tile.done .badge { opacity: .9; }
+  .expired-art { background: repeating-linear-gradient(135deg, #111113 0 12px, #141416 12px 24px); color: var(--muted); }
+  .expired-art .state { color: var(--text); }
   .badge .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 0 3px rgba(255,190,85,.18); animation: pulse 1.6s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .4; } }
 
@@ -469,6 +475,9 @@
     stop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>',
     img: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/></svg>',
     bars: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 18v-4M10 18V9M15 18v-7M20 18V5"/></svg>',
+    cloudUp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a4.5 4.5 0 01-.6-8.96A6 6 0 0118 9.5a4 4 0 01-1 7.9"/><path d="M12 12v8m0-8l-3 3m3-3l3 3"/></svg>',
+    cloudOk: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a4.5 4.5 0 01-.6-8.96A6 6 0 0118 9.5a4 4 0 01-1 8.5H7z"/><path d="M9.5 13.5l2 2 3.5-3.5"/></svg>',
+    cloudOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a4.5 4.5 0 01-.6-8.96A6 6 0 0118 9.5a4 4 0 01-1 8.5H7z"/><path d="M3 3l18 18"/></svg>',
     sliders: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>',
     text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 6h14M5 12h14M5 18h9"/></svg>',
     layers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/></svg>',
@@ -570,7 +579,7 @@
       if (/disabled|profile/i.test(e.message)) { keepLoginError = true; await sb.auth.signOut(); }
       return;
     }
-    S.profile = me.profile; S.spent = me.spent; S.models = me.models;
+    S.profile = me.profile; S.spent = me.spent; S.models = me.models; S.storage = me.storage;
     if (!S.models.find((m) => m.id === S.settings.model)) S.settings.model = me.default;
     startApp();
     await loadGens();
@@ -944,7 +953,7 @@
   function addRef(file) {
     const m = model(); const kind = kindOf(file);
     if (!kind) return toast(`${file.name}: use JPG/PNG/WebP, MP4/MOV, or WAV/MP3`, "error");
-    if (file.size > 100 * 1024 * 1024) return toast(`${file.name} is over 100 MB`, "error");
+    if (file.size > 50 * 1024 * 1024) return toast(`${file.name} is over 50 MB. Trim or compress it first.`, "error");
     if (S.settings.mode !== "ref") {
       if (!m.modes.includes("ref")) return toast(`${m.label} doesn't take references`, "error");
       S.settings.mode = "ref"; commit();
@@ -1167,25 +1176,39 @@
   }
 
   async function poll() {
-    const ids = [...S.gens.values()].filter((g) => !TERMINAL.includes(g.status) || (g.status === "completed" && !g.storage_path)).map((g) => g.id);
+    // Pending jobs, plus finished ones still waiting for their auto-save to R2.
+    const ids = [...S.gens.values()].filter((g) => !TERMINAL.includes(g.status) ||
+      (S.storage?.autoKeep && g.status === "completed" && !g.kept && !isExpired(g))).map((g) => g.id);
     if (!ids.length) return;
     try { const r = await api("refresh", { ids }); r.generations.forEach((g) => g && upsertGen(g)); } catch {}
   }
   function tick() { $$("[data-elapsed]").forEach((el) => (el.textContent = fmtElapsed(el.dataset.elapsed))); }
 
-  async function videoUrl(g, download = false) {
-    if (g.preview) return null;
-    if (g.storage_path) {
-      const key = g.storage_path + (download ? "#dl" : "");
-      const hit = S.videoUrls.get(key);
-      if (hit && hit.exp > Date.now()) return hit.url;
-      const { data } = await sb.storage.from("outputs").createSignedUrl(g.storage_path, 3600, download ? { download: `video-${g.id.slice(0, 8)}.mp4` } : undefined);
-      if (data?.signedUrl) { S.videoUrls.set(key, { url: data.signedUrl, exp: Date.now() + 50 * 60_000 }); return data.signedUrl; }
-    }
-    return g.hf_video_url;
+  // Where a finished video plays from: the saved copy in R2 if kept, else Higgsfield's link
+  // (valid ~7 days). Kept videos use private links that last an hour; fetched in batches.
+  const isExpired = (g) => !g.kept && !!g.hf_expires_at && new Date(g.hf_expires_at).getTime() < Date.now();
+  const daysLeft = (g) => Math.max(0, Math.ceil((new Date(g.hf_expires_at).getTime() - Date.now()) / 864e5));
+
+  async function prefetchKept(gens, download = false) {
+    const need = gens.filter((g) => g.kept && !g.preview && !(S.videoUrls.get(g.id + (download ? "#dl" : ""))?.exp > Date.now())).map((g) => g.id);
+    if (!need.length) return;
+    try {
+      const { urls } = await api("urls", { ids: need, download });
+      for (const [id, url] of Object.entries(urls)) S.videoUrls.set(id + (download ? "#dl" : ""), { url, exp: Date.now() + 50 * 60_000 });
+    } catch (e) { console.warn("couldn't get saved-video links:", e.message); }
   }
 
-  const cardSig = (g) => [g.status, g.storage_path, g.hf_video_url, g.error].join("|");
+  async function videoUrl(g, download = false) {
+    if (g.preview) return null;
+    if (g.kept) {
+      await prefetchKept([g], download);
+      const hit = S.videoUrls.get(g.id + (download ? "#dl" : ""));
+      if (hit) return hit.url;
+    }
+    return isExpired(g) ? null : g.hf_video_url;
+  }
+
+  const cardSig = (g) => [g.status, g.kept, g.hf_video_url, g.error, isExpired(g)].join("|");
   const modelLabel = (id) => S.models.find((m) => m.id === id)?.label || id;
   const ratioOf = (g) => { const a = g.params?.aspect_ratio; return !a || a === "auto" ? "16/9" : a.replace(":", "/"); };
 
@@ -1214,6 +1237,7 @@
     $("#empty").classList.toggle("hidden", list.length > 0);
     $("#emptyTitle").textContent = all.length ? "Nothing in this view" : "Create your first video";
     $("#emptySub").innerHTML = all.length ? "Try another filter." : "Add images, videos or audio below, describe the shot, and hit Generate.";
+    await prefetchKept(list.filter((g) => g.status === "completed")); // one request for all saved videos
     const keep = new Set(list.map((g) => g.id));
     $$(".tile", grid).forEach((c) => { if (!keep.has(c.dataset.id)) c.remove(); });
     let prevEl = null;
@@ -1236,12 +1260,22 @@
     const p = g.params || {};
     const tags = `<div class="tags"><span class="tag accent">${esc(modelLabel(g.model))}</span><span class="tag">${esc(p.resolution || "")}</span><span class="tag">${esc(p.duration || "")}s</span><span class="tag">${money(g.est_cost_usd)}</span></div>`;
     let body = "", tools = `<button class="tool" data-act="reuse" title="Reuse settings">${I.reuse}</button>`;
-    if (g.status === "completed") {
+    if (g.status === "completed" && isExpired(g)) {
+      body = `<div class="failed-art expired-art"><div class="state">Link expired</div><div>Higgsfield keeps videos ~7 days and this one wasn't saved. Use Reuse to make it again.</div></div>`;
+    } else if (g.status === "completed") {
       el.classList.add("done");
       const url = await videoUrl(g);
       body = url ? `<video src="${esc(url)}" muted loop playsinline preload="metadata"></video>`
-                 : `<div class="poster" style="background:${g.preview}"></div>`;
+                 : `<div class="poster" style="background:${g.preview || "#111"}"></div>`;
       body += `<div class="shade"></div><div class="info"><p>${esc(g.prompt || "")}</p>${tags}</div>`;
+      if (g.kept) body += `<span class="badge ok" title="Saved permanently">${I.cloudOk}Saved</span>`;
+      else if (g.hf_expires_at) {
+        const d = daysLeft(g);
+        body += `<span class="badge ${d <= 2 ? "warn" : ""}" title="Higgsfield's link expires ${new Date(g.hf_expires_at).toLocaleString()}">${I.clock}${d ? `Expires in ${d}d` : "Expires today"}</span>`;
+      }
+      tools += g.kept
+        ? `<button class="tool" data-act="unkeep" title="Remove saved copy (frees storage)">${I.cloudOff}</button>`
+        : `<button class="tool" data-act="keep" title="Save permanently">${I.cloudUp}</button>`;
       tools += `<button class="tool" data-act="dl" title="Download">${I.dl}</button>`;
     } else if (["failed", "nsfw", "canceled"].includes(g.status)) {
       const t = g.status === "canceled" ? "Cancelled" : g.status === "nsfw" ? "Blocked by filter" : "Failed";
@@ -1265,6 +1299,7 @@
       e.stopPropagation();
       if (b.dataset.act === "reuse") reuse(g);
       if (b.dataset.act === "dl") download(g);
+      if (b.dataset.act === "keep" || b.dataset.act === "unkeep") toggleKeep(g, b);
       if (b.dataset.act === "cancel") {
         try { const r = await api("cancel", { id: g.id }); upsertGen(r.generation); toast("Cancelled, not charged"); const me = await api("me"); S.spent = me.spent; renderSpend(); }
         catch (err) { toast(err.message, "error"); }
@@ -1278,6 +1313,31 @@
     $$(".chip[data-filter]").forEach((x) => x.classList.toggle("active", x === c));
     renderGrid();
   }));
+
+  async function toggleKeep(g, btn) {
+    if (PREVIEW) return toast("Preview mode: nothing is saved");
+    const keep = !g.kept;
+    if (!keep && !confirmInline(btn, "Remove the saved copy?")) return;
+    btn && (btn.disabled = true);
+    try {
+      if (keep) toast("Saving… large videos can take a few seconds");
+      const { generation } = await api(keep ? "keep" : "unkeep", { id: g.id });
+      S.videoUrls.delete(g.id); S.videoUrls.delete(g.id + "#dl");
+      upsertGen(generation);
+      toast(keep ? "Saved permanently" : (isExpired(generation) ? "Saved copy removed" : "Saved copy removed. Still playable from Higgsfield until its link expires"), "ok");
+      api("me").then((me) => { S.storage = me.storage; }).catch(() => {});
+    } catch (e) { toast(e.message, "error"); }
+    finally { btn && (btn.disabled = false); }
+  }
+  // Two-step confirm without a browser dialog: first click arms the button, second click confirms.
+  function confirmInline(btn, msg) {
+    if (!btn) return true;
+    if (btn.dataset.armed === "1") return true;
+    btn.dataset.armed = "1"; btn.title = msg + " (click again)";
+    toast(msg + " Click again to confirm.");
+    setTimeout(() => { delete btn.dataset.armed; }, 4000);
+    return false;
+  }
 
   async function download(g) {
     const url = await videoUrl(g, true);
@@ -1299,10 +1359,12 @@
           <div><small>Ratio</small><b>${esc(p.aspect_ratio || "Auto")}</b></div>
           <div><small>Cost</small><b>${money(g.est_cost_usd)}</b></div>
           <div><small>Created</small><b>${timeAgo(g.created_at)}</b></div>
+          <div style="grid-column:1/-1"><small>Storage</small><b>${g.kept ? "Saved permanently" : g.hf_expires_at ? `Not saved · Higgsfield link expires in ${daysLeft(g)}d` : "Not saved"}</b></div>
         </div>
-        <div style="display:flex;gap:8px;margin-top:auto">
+        <div style="display:flex;gap:8px;margin-top:auto;flex-wrap:wrap">
           <button class="btn" data-act="reuse" style="flex:1">${I.reuse}Reuse</button>
-          <button class="btn accent" data-act="dl" style="flex:1">${I.dl}Download</button>
+          <button class="btn" data-act="${g.kept ? "unkeep" : "keep"}" style="flex:1">${g.kept ? I.cloudOff + "Unsave" : I.cloudUp + "Save"}</button>
+          <button class="btn accent" data-act="dl" style="flex:1 1 100%">${I.dl}Download</button>
         </div>
       </div></div>`;
     document.body.appendChild(bg);
@@ -1311,6 +1373,7 @@
       const a = e.target.closest("[data-act]")?.dataset.act;
       if (a === "dl") download(g);
       if (a === "reuse") { bg.remove(); reuse(g); }
+      if (a === "keep" || a === "unkeep") { const btn = e.target.closest("[data-act]"); if (a === "keep" || btn.dataset.armed === "1") bg.remove(); toggleKeep(g, btn); }
     });
   }
 
@@ -1337,7 +1400,20 @@
   }
 
   // ================= ADMIN =================
+  // Saved-video storage on Cloudflare R2 (free tier 10 GB; auto-saving stops at the cap).
+  function storageStat() {
+    const st = S.storage; if (!st) return "";
+    const gb = (b) => (b / 1024 ** 3).toFixed(b < 1024 ** 3 ? 2 : 1);
+    const pct = st.cap ? Math.min(100, (st.used / st.cap) * 100) : 0;
+    const note = pct >= 100 ? "Full: auto-saving paused. Unsave old videos to free space."
+      : pct >= 80 ? "Getting full" : st.autoKeep ? "Every finished video is saved" : "Only videos marked Save";
+    return `<div class="stat"><div class="l">Saved videos (R2)</div><div class="v">${gb(st.used)} <span style="font-size:14px;color:var(--muted);font-weight:500">/ ${gb(st.cap)} GB</span></div>
+      <div class="mini-bar" style="width:100%;margin:10px 0 6px"><i class="${pct >= 80 ? "over" : ""}" style="width:${pct}%"></i></div>
+      <div class="l" style="font-size:11.5px">${note}</div></div>`;
+  }
+
   async function loadAdmin() {
+    if (!PREVIEW) api("me").then((me) => { S.storage = me.storage; }).catch(() => {});
     let people, gens;
     if (PREVIEW) { people = PREVIEW_DATA.people; gens = [...S.gens.values()]; }
     else {
@@ -1363,7 +1439,7 @@
       ["Videos finished", gens.filter((g) => g.status === "completed").length],
       ["Minutes generated", (seconds / 60).toFixed(1)],
       ["Generating now", gens.filter((g) => !TERMINAL.includes(g.status)).length],
-    ].map(([l, v]) => `<div class="stat"><div class="l">${l}</div><div class="v">${v}</div></div>`).join("");
+    ].map(([l, v]) => `<div class="stat"><div class="l">${l}</div><div class="v">${v}</div></div>`).join("") + storageStat();
 
     const nameOf = new Map(people.map((p) => [p.id, p.display_name || p.email]));
     $("#usersTable").innerHTML = `<thead><tr><th>Person</th><th>Spend / budget</th><th>Videos</th><th>Monthly budget ($)</th><th>Access</th></tr></thead><tbody>` +
@@ -1447,9 +1523,11 @@
         id: "g" + i, user_id: x.who, model: "happy-wan", mode: "ref", status: x.status, created_at: ago(x.m),
         prompt: prompts[i % prompts.length], params: { duration: x.dur, resolution: x.res, aspect_ratio: x.ratio, generate_audio: true },
         est_cost_usd: x.status === "failed" ? 0 : rate * x.dur, error: x.error, preview: grads[i % grads.length], media: {},
+        kept: x.status === "completed" && i % 2 === 0, hf_expires_at: new Date(Date.now() + (i === 3 ? 1 : 6) * 864e5 - x.m * 60000).toISOString(),
       });
     });
     S.spent = 4.35;
+    S.storage = { used: 1.4 * 1024 ** 3, cap: 9 * 1024 ** 3, autoKeep: true };
     document.body.insertAdjacentHTML("beforeend", '<div class="preview-banner">Preview · sample data</div>');
     startApp();
     renderGrid();

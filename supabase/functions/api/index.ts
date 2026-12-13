@@ -11,7 +11,8 @@ import {
   type Validated,
   withMedia,
 } from "../_shared/models.ts";
-import { hf, refreshGeneration, TERMINAL } from "../_shared/hf.ts";
+import { AUTO_KEEP, hf, KEEP_CAP_BYTES, keepVideo, keptBytesTotal, refreshGeneration, TERMINAL } from "../_shared/hf.ts";
+import { r2Delete, r2SignedUrl } from "../_shared/r2.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const admin = createClient(SUPABASE_URL, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
@@ -38,7 +39,17 @@ Deno.serve(async (req) => {
     const body = await req.json().catch(() => ({}));
     switch (body.action) {
       case "me":
-        return json({ profile, spent: await monthSpend(user.id), ...publicModels() });
+        background(cleanOldRefs(user.id));
+        return json({
+          profile, spent: await monthSpend(user.id), ...publicModels(),
+          storage: { used: await keptBytesTotal(admin), cap: KEEP_CAP_BYTES, autoKeep: AUTO_KEEP },
+        });
+      case "keep":
+        return json({ generation: await keepVideo(admin, await ownedGeneration(user.id, profile, body.id)) });
+      case "unkeep":
+        return json(await unkeep(user.id, profile, body.id));
+      case "urls":
+        return json(await keptUrls(user.id, profile, body.ids, body.download === true));
       case "estimate":
         return json(await estimate(body));
       case "generate":
@@ -221,8 +232,15 @@ async function refresh(userId: string, profile: Profile, ids: unknown) {
           .eq("id", g.id).select().single();
         return data;
       }
-      const stuckCopy = g.status === "completed" && !g.storage_path && age > 2 * 60_000;
-      if ((!TERMINAL.includes(g.status) && age > 8_000) || stuckCopy) {
+      // Auto-keep didn't happen (e.g. a save failed): retry while Higgsfield's link is still valid.
+      const retryKeep = AUTO_KEEP && g.status === "completed" && !g.kept && age > 2 * 60_000 &&
+        (!g.hf_expires_at || new Date(g.hf_expires_at).getTime() > now);
+      if (retryKeep) {
+        await admin.from("generations").update({ updated_at: new Date().toISOString() }).eq("id", g.id); // throttle retries
+        background(keepVideo(admin, g, { auto: true }));
+        return g;
+      }
+      if (!TERMINAL.includes(g.status) && age > 8_000) {
         try {
           const { row, copy } = await refreshGeneration(admin, g);
           if (copy) background(copy);
@@ -258,4 +276,42 @@ async function cancel(userId: string, profile: Profile, id: unknown) {
     })
     .eq("id", g.id).select().single();
   return { generation: data };
+}
+
+// ---------- kept videos (Cloudflare R2) ----------
+async function ownedGeneration(userId: string, profile: Profile, id: unknown) {
+  const { data: g } = await admin.from("generations").select("*").eq("id", String(id)).maybeSingle();
+  if (!g || (g.user_id !== userId && profile.role !== "admin")) throw new HttpError(404, "Video not found");
+  return g;
+}
+
+async function unkeep(userId: string, profile: Profile, id: unknown) {
+  const g = await ownedGeneration(userId, profile, id);
+  if (!g.kept) return { generation: g };
+  if (g.kept_key) await r2Delete(g.kept_key);
+  const { data } = await admin.from("generations")
+    .update({ kept: false, kept_key: null, kept_bytes: null, kept_at: null, updated_at: new Date().toISOString() })
+    .eq("id", g.id).select().single();
+  return { generation: data };
+}
+
+/** Private, time-limited links to play (or download) kept videos. */
+async function keptUrls(userId: string, profile: Profile, ids: unknown, download: boolean) {
+  if (!Array.isArray(ids) || !ids.length) return { urls: {} };
+  let q = admin.from("generations").select("id,user_id,kept,kept_key").in("id", ids.slice(0, 60).map(String)).eq("kept", true);
+  if (profile.role !== "admin") q = q.eq("user_id", userId);
+  const { data } = await q;
+  const urls: Record<string, string> = {};
+  for (const g of data ?? []) {
+    if (g.kept_key) urls[g.id] = await r2SignedUrl(g.kept_key, 3600, download ? `video-${String(g.id).slice(0, 8)}.mp4` : undefined);
+  }
+  return { urls };
+}
+
+/** Reference uploads are only needed for a while (Reuse). Clear this user's older than 14 days. */
+async function cleanOldRefs(userId: string) {
+  const { data: files } = await admin.storage.from("refs").list(userId, { limit: 1000 });
+  const cutoff = Date.now() - 14 * 864e5;
+  const old = (files ?? []).filter((f) => f.created_at && new Date(f.created_at).getTime() < cutoff).map((f) => `${userId}/${f.name}`);
+  if (old.length) await admin.storage.from("refs").remove(old);
 }

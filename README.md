@@ -29,7 +29,10 @@ an Edge Function relay.
 - Email + password login; accounts are created by the admin only. Sessions persist in the browser.
 - Per-person **monthly budget** (default $25); generation is blocked once it's reached.
 - **Admin tab:** spend per person, budgets, on/off access switch, and all activity this month.
-- Finished videos are copied to Supabase Storage, because Higgsfield deletes its copies after about 7 days.
+- Finished videos are saved to **Cloudflare R2** (10 GB free, no bandwidth fees), because Higgsfield
+  deletes its copies after about 7 days. Auto-saving stops at a 9 GB cap. Anyone can **Unsave** to free
+  space, and unsaved videos show an *Expires in Nd* badge.
+- Uploaded references are cleared after 14 days (Reuse works until then). Uploads are limited to 50 MB each.
 - Failed, blocked or cancelled jobs cost nothing and don't count against budgets.
 
 ## How it works
@@ -46,7 +49,7 @@ Edge Function "api" ── Higgsfield key ──►  api.higgsfield.ai
    ▼                                        ▼
 Postgres (profiles, generations)  ◄──  Edge Function "hf-webhook"
                                          re-checks status with Higgsfield and
-                                         copies the video into Storage (outputs/)
+                                         saves the video to Cloudflare R2
 ```
 
 Row-level security means each person reads only their own jobs and files; admins read everything.
@@ -88,6 +91,15 @@ In Supabase → **Edge Functions → Secrets**, add:
 | `HF_KEY_SECRET` | Higgsfield Key Secret |
 | `WEBHOOK_TOKEN` | Any long random string |
 | `MAX_ACTIVE_JOBS` | *(optional)* jobs one person can run at once, default 4 |
+| `R2_ACCOUNT_ID` | Cloudflare account ID (for saving videos) |
+| `R2_ACCESS_KEY_ID` | R2 API token, Access Key ID |
+| `R2_SECRET_ACCESS_KEY` | R2 API token, Secret Access Key |
+| `R2_BUCKET` | R2 bucket name, e.g. `bwf-videos` |
+| `AUTO_KEEP` | *(optional)* `false` = only save videos people mark Save. Default `true` |
+| `KEEP_CAP_GB` | *(optional)* stop auto-saving at this size. Default `9` |
+
+**R2 bucket:** Cloudflare → R2 Object Storage → Create bucket (keep it private). Then
+*Manage R2 API Tokens* → Create API token → **Object Read & Write**, limited to that bucket.
 
 ### 3. Auth
 - **Authentication → Sign In / Providers → Email:** turn **off** "Allow new users to sign up".
