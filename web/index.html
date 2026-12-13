@@ -329,6 +329,15 @@
   .stat { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 18px; }
   .stat .v { font-size: 28px; font-weight: 700; letter-spacing: -0.03em; margin-top: 6px; font-variant-numeric: tabular-nums; }
   .stat .l { color: var(--muted); font-size: 12.5px; font-weight: 500; }
+  .setup-card { display: grid; grid-template-columns: 1fr auto; gap: 12px 16px; align-items: center; background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 16px 18px; margin-bottom: 14px; }
+  .setup-card .l { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .setup-results { grid-column: 1 / -1; display: grid; gap: 6px; }
+  .setup-results:empty { display: none; }
+  .setup-row { display: flex; gap: 10px; align-items: baseline; font-size: 13px; padding: 9px 12px; border-radius: 10px; background: var(--hover); }
+  .setup-row b { min-width: 96px; }
+  .setup-row.ok b { color: var(--ok); }
+  .setup-row.bad b { color: var(--danger); }
+  .setup-row span { color: #d4d4d8; word-break: break-word; }
   .section-title { font-size: 15px; font-weight: 600; margin: 28px 0 12px; }
   .table-wrap { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -418,6 +427,11 @@
   </main>
 
   <main id="viewAdmin" class="hidden">
+    <div class="setup-card">
+      <div><b>Setup check</b><div class="l">Tests the Higgsfield key and saved-video storage. Free: nothing is generated.</div></div>
+      <button class="btn" id="healthBtn">Check setup</button>
+      <div class="setup-results" id="healthOut"></div>
+    </div>
     <div class="stats" id="adminStats"></div>
     <h3 class="section-title">People</h3>
     <div class="table-wrap"><table id="usersTable"></table></div>
@@ -1411,6 +1425,19 @@
       <div class="mini-bar" style="width:100%;margin:10px 0 6px"><i class="${pct >= 80 ? "over" : ""}" style="width:${pct}%"></i></div>
       <div class="l" style="font-size:11.5px">${note}</div></div>`;
   }
+
+  $("#healthBtn").addEventListener("click", async () => {
+    const btn = $("#healthBtn"), out = $("#healthOut");
+    if (PREVIEW) { out.innerHTML = '<div class="setup-row"><span>Preview mode: nothing is checked.</span></div>'; return; }
+    btn.disabled = true; btn.textContent = "Checking…"; out.innerHTML = "";
+    try {
+      const r = await api("health");
+      const label = { higgsfield: "Higgsfield", storage: "Storage (R2)", webhook: "Webhook" };
+      out.innerHTML = Object.entries(r).map(([k, v]) =>
+        `<div class="setup-row ${v.ok ? "ok" : "bad"}"><b>${v.ok ? "✓" : "✕"} ${label[k] || k}</b><span>${esc(v.detail)}</span></div>`).join("");
+    } catch (e) { out.innerHTML = `<div class="setup-row bad"><b>✕ Check failed</b><span>${esc(e.message)}</span></div>`; }
+    finally { btn.disabled = false; btn.textContent = "Check again"; }
+  });
 
   async function loadAdmin() {
     if (!PREVIEW) api("me").then((me) => { S.storage = me.storage; }).catch(() => {});

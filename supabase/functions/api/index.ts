@@ -12,7 +12,7 @@ import {
   withMedia,
 } from "../_shared/models.ts";
 import { AUTO_KEEP, hf, KEEP_CAP_BYTES, keepVideo, keptBytesTotal, refreshGeneration, TERMINAL } from "../_shared/hf.ts";
-import { r2Delete, r2SignedUrl } from "../_shared/r2.ts";
+import { r2Delete, r2Put, r2SignedUrl } from "../_shared/r2.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const admin = createClient(SUPABASE_URL, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
@@ -50,6 +50,9 @@ Deno.serve(async (req) => {
         return json(await unkeep(user.id, profile, body.id));
       case "urls":
         return json(await keptUrls(user.id, profile, body.ids, body.download === true));
+      case "health":
+        if (profile.role !== "admin") throw new HttpError(403, "Admins only");
+        return json(await health());
       case "estimate":
         return json(await estimate(body));
       case "generate":
@@ -276,6 +279,31 @@ async function cancel(userId: string, profile: Profile, id: unknown) {
     })
     .eq("id", g.id).select().single();
   return { generation: data };
+}
+
+// ---------- setup check (Admin tab) ----------
+// Higgsfield: a free price estimate proves the key works. R2: write + delete a tiny file.
+async function health() {
+  const out: Record<string, { ok: boolean; detail: string }> = {};
+  try {
+    const r = await hf("estimate/bytedance/seedance-2.0/text-to-video", { body: { prompt: "setup check", duration: 5, resolution: "480p" } });
+    out.higgsfield = { ok: true, detail: `API key works${r?.usd ? ` (5s 480p test price: $${r.usd})` : ""}` };
+  } catch (e) {
+    out.higgsfield = { ok: false, detail: e instanceof Error ? e.message : String(e) };
+  }
+  try {
+    const key = `_healthcheck/${crypto.randomUUID()}.txt`;
+    await r2Put(key, new TextEncoder().encode("ok"), "text/plain");
+    await r2Delete(key);
+    out.storage = { ok: true, detail: `Cloudflare R2 bucket "${Deno.env.get("R2_BUCKET")}" can save and delete files` };
+  } catch (e) {
+    out.storage = { ok: false, detail: e instanceof Error ? e.message : String(e) };
+  }
+  const token = Deno.env.get("WEBHOOK_TOKEN") ?? "";
+  out.webhook = token.length >= 16
+    ? { ok: true, detail: "WEBHOOK_TOKEN is set" }
+    : { ok: false, detail: token ? "WEBHOOK_TOKEN is too short (use 16+ random characters)" : "WEBHOOK_TOKEN is missing; finished videos will still show up, just ~15s slower" };
+  return out;
 }
 
 // ---------- kept videos (Cloudflare R2) ----------
