@@ -1,99 +1,142 @@
-# Studio — private Higgsfield video generator
+# Black & White Films — Studio
 
-A Higgsfield-style page for your group, backed by Supabase. The Higgsfield API key
-lives only on Supabase as a secret. Each person logs in with their own account, and every
-generation is logged with its cost, with a monthly budget per person.
+A private, Higgsfield-style video generation studio for a small team. People sign in, add
+reference images, videos or audio, write a prompt and generate videos through the
+[Higgsfield API](https://docs.higgsfield.ai). Each person has a monthly budget, every
+generation is logged with its cost, and an admin view shows who spent what.
 
-```
-web/index.html  ──login──►  Supabase Auth
-     │
-     └─ action ─►  Edge Function "api"  ── HF key ──►  api.higgsfield.ai
-                     │  checks login, budget,              │
-                     │  logs to "generations"              │ webhook when done
-                     ▼                                     ▼
-               Postgres + Storage  ◄── copies video ── Edge Function "hf-webhook"
-```
-
-Models: **Happy Wan** (reference-to-video, default), **Seedance 2.5**, **Seedance 2.0**.
-Add or change models in `supabase/functions/_shared/models.ts`; the page builds its menus from that file.
+The Higgsfield API key never reaches the browser. It lives only as a Supabase secret and is used by
+an Edge Function relay.
 
 ---
 
-## One-time setup (≈15 minutes)
+## Features
 
-### 1. Higgsfield
-1. Create an API key in the Higgsfield developer console. You get a **Key ID** and a **Key Secret**.
-2. Add funds to the **API balance**. This is separate from website credits.
+**Creating**
+- Models: **Happy Wan** (reference-to-video, up to 45 s), **Seedance 2.5** and **Seedance 2.0**
+  (text, start/end frames, or references). Add or change models in one file (`models.ts`).
+- References: up to 50 images, 10 videos and 10 audio clips (Happy Wan). Add them with **+**,
+  **drag & drop anywhere** on the page, or **Ctrl+V**. They're labelled *Image 1*, *Video 1*… so
+  the prompt can refer to them.
+- Duration slider, quality (480p draft by default), aspect ratio, audio and bitrate. All of these sit in
+  one bar; on small screens, extra options fold into a **Settings** button.
+- Live price on the Generate button, computed from Higgsfield's published per-second prices,
+  including billed reference-video seconds.
+- Gallery with live status (queued → generating → done), hover preview, full-screen viewer,
+  download, **Reuse** (load a past video's settings and references), and cancel while queued.
 
-### 2. Supabase dashboard
-1. **Authentication → Sign In / Providers → Email**: keep Email enabled, and turn **off**
-   "Allow new users to sign up". Only accounts you create can log in.
-2. **Project Settings → API** (or **API Keys**): copy the **Project URL** and the **anon / publishable** key.
-   Put both into `web/config.js`. These two are safe to share. Never put the `service_role` key there.
+**Running it as a team**
+- Email + password login; accounts are created by the admin only. Sessions persist in the browser.
+- Per-person **monthly budget** (default $25); generation is blocked once it's reached.
+- **Admin tab:** spend per person, budgets, on/off access switch, and all activity this month.
+- Finished videos are copied to Supabase Storage, because Higgsfield deletes its copies after about 7 days.
+- Failed, blocked or cancelled jobs cost nothing and don't count against budgets.
 
-### 3. Deploy (PowerShell, inside this folder)
+## How it works
+
+```
+Browser (web/index.html)
+   │  sign-in ───────────────►  Supabase Auth
+   │  uploads references ────►  Supabase Storage (refs/)
+   │  { action } + login token
+   ▼
+Edge Function "api" ── Higgsfield key ──►  api.higgsfield.ai
+   │  checks login, access, budget          │
+   │  logs every job in "generations"       │  webhook when a job finishes
+   ▼                                        ▼
+Postgres (profiles, generations)  ◄──  Edge Function "hf-webhook"
+                                         re-checks status with Higgsfield and
+                                         copies the video into Storage (outputs/)
+```
+
+Row-level security means each person reads only their own jobs and files; admins read everything.
+All writes go through the Edge Functions.
+
+## Project layout
+
+| Path | What it is |
+|---|---|
+| `web/index.html` | The whole frontend: one file, no build step |
+| `web/config.js` | Supabase URL + publishable key (safe to be public) and the app name |
+| `supabase/functions/api/` | Relay: `me`, `estimate`, `generate`, `refresh`, `cancel` |
+| `supabase/functions/hf-webhook/` | Receives Higgsfield's completion callback |
+| `supabase/functions/_shared/models.ts` | Model list, limits, prices, request validation |
+| `supabase/functions/_shared/hf.ts` | Higgsfield API client and status/copy logic |
+| `supabase/migrations/` | Tables, access rules, storage buckets, triggers |
+
+## Setup
+
+You need a [Supabase](https://supabase.com) project, a Higgsfield API key (Key ID + Secret) with
+API balance, and Node.js (for `npx supabase`).
+
+### 1. Database and functions
 ```powershell
-cd "$HOME\seedance-studio"
-npx supabase login                                  # opens the browser once
-npx supabase link --project-ref YOUR_PROJECT_REF    # the ref is in the project URL
-npx supabase db push                                # creates tables, rules, storage buckets
-
-# Secrets: type these yourself, don't paste them into chats.
-$token = [guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
-npx supabase secrets set HF_KEY_ID=your_key_id HF_KEY_SECRET=your_key_secret WEBHOOK_TOKEN=$token
-
-npx supabase functions deploy api --no-verify-jwt
-npx supabase functions deploy hf-webhook --no-verify-jwt
+npx supabase login
+npx supabase link --project-ref <your-project-ref>
+npx supabase db push --remote
+npx supabase functions deploy api --no-verify-jwt --remote
+npx supabase functions deploy hf-webhook --no-verify-jwt --remote
 ```
-(`--no-verify-jwt` is intended: `api` checks the login itself, and `hf-webhook` is protected by `WEBHOOK_TOKEN`.)
+`--no-verify-jwt` is intentional: `api` verifies the login itself, and `hf-webhook` is protected by a token.
 
-Optional secret: `MAX_ACTIVE_JOBS` (default 4), the number of videos one person can have generating at once.
+### 2. Secrets
+In Supabase → **Edge Functions → Secrets**, add:
 
-### 4. Add people
-**Authentication → Users → Add user → Create new user**: enter email + password and tick **Auto Confirm User**.
-Send each person their email/password. They can change the password from the avatar menu.
+| Name | Value |
+|---|---|
+| `HF_KEY_ID` | Higgsfield Key ID |
+| `HF_KEY_SECRET` | Higgsfield Key Secret |
+| `WEBHOOK_TOKEN` | Any long random string |
+| `MAX_ACTIVE_JOBS` | *(optional)* jobs one person can run at once, default 4 |
 
-### 5. Make yourself admin
-**SQL Editor**:
-```sql
-update public.profiles set role = 'admin' where email = 'you@example.com';
-```
-Admins get an **Admin** tab with spend per person, budgets (default $25/month each), an on/off
-switch per person, and all activity this month. Admins have no budget limit.
+### 3. Auth
+- **Authentication → Sign In / Providers → Email:** turn **off** "Allow new users to sign up".
+- **Authentication → Users → Add user:** create each person with a password, and tick *Auto Confirm User*.
+- Set display names and make yourself admin in the **SQL Editor**:
+  ```sql
+  update auth.users
+  set raw_user_meta_data = coalesce(raw_user_meta_data, '{}'::jsonb) || '{"display_name": "Your Name"}'
+  where email = 'you@example.com';
 
-### 6. Use it
-Double-click `web/index.html`. To give it to friends, send them the `web` folder (`index.html` + `config.js`).
-It has no secrets in it. They sign in once and stay signed in on that computer.
-Later you can drag the `web` folder onto Netlify Drop or any static host to get a link instead.
+  update public.profiles set role = 'admin' where email = 'you@example.com';
+  ```
 
-### 7. First test (costs about $0.10)
-Happy Wan, **Reference** tab, add one image, prompt "slow camera push-in", **2s**, **480p** → Generate.
-It should go *In queue → Generating → video*. If Higgsfield rejects something, its exact error shows in a red toast
-and in the Admin activity table.
+### 4. Frontend config
+Put your project URL and **publishable/anon** key in `web/config.js`. Never use the `service_role` key there.
 
----
+### 5. Hosting
+The `web/` folder is a static site. **Cloudflare Pages** (works with private repos, free):
+Workers & Pages → Create → Pages → Connect to Git → this repo → Framework *None*,
+build command *(empty)*, output directory **`web`**. Every push to `main` redeploys.
+You can also just open `web/index.html` locally.
+
+To preview the design without signing in, open the page with `#preview` at the end of the URL.
+It shows sample data and sends nothing.
 
 ## Costs
-- Happy Wan (published price): **$0.05/s at 480p, $0.10/s at 720p, $0.20/s at 1080p**, charged on
-  output seconds **plus the length of any reference videos**. Image and audio references are free.
-  The page shows this price before you click Generate.
-- Seedance: priced via Higgsfield's `/estimate` endpoint. If that's unavailable, a rough built-in rate is used, marked "~".
-- Failed, blocked (NSFW) and cancelled jobs are not charged and don't count toward budgets.
-- Tip: draft at 480p, then use **Reuse** on the best result and re-run it at 720p/1080p.
 
-## Where things are
-| Path | What |
-|---|---|
-| `web/index.html` | The whole frontend (no build step) |
-| `web/config.js` | Supabase URL + anon key |
-| `supabase/migrations/…_init.sql` | Tables, access rules, storage buckets |
-| `supabase/functions/api` | Relay: estimate, generate, refresh, cancel |
-| `supabase/functions/hf-webhook` | Receives Higgsfield's "done" callback, saves the video |
-| `supabase/functions/_shared/models.ts` | Model list, limits, prices |
+| Model | 480p | 720p | 1080p |
+|---|---|---|---|
+| Happy Wan | $0.05/s | $0.10/s | $0.20/s |
+
+Happy Wan charges for output seconds **plus** the length of any reference videos. Image and audio
+references are free. Seedance prices come from Higgsfield's `/estimate` endpoint. Tip: draft at 480p, then
+use **Reuse** to re-run the best take at a higher quality.
 
 ## Troubleshooting
-- **"Higgsfield rejected the API key"**: re-run `secrets set` with the right Key ID/Secret.
-- **"API balance may be empty"**: top up the Higgsfield API balance.
-- **Video stuck "In queue" for a long time**: Higgsfield's queue is busy. The page re-checks every 15s, even if the webhook is missed.
-- **Function logs**: Supabase dashboard → Edge Functions → `api` / `hf-webhook` → Logs.
-- Finished videos are copied into the `outputs` storage bucket, because Higgsfield deletes its copies after about 7 days.
+
+| Symptom | Fix |
+|---|---|
+| "Higgsfield rejected the API key" | Re-check `HF_KEY_ID` / `HF_KEY_SECRET` secrets |
+| "API balance may be empty" | Top up the Higgsfield **API** balance (separate from website credits) |
+| Login works but bounces back | Run `npx supabase db push --remote` (the grants migration) |
+| Nothing loads after a quiet week | Free Supabase projects pause after ~7 days idle: **Restore project** in the dashboard |
+| Stuck "In queue" | Higgsfield is busy; the page re-checks every 15 s even if a webhook is missed |
+
+Function logs: Supabase → Edge Functions → `api` / `hf-webhook` → Logs.
+
+## Adding a model
+
+Add an entry to `MODELS` in `supabase/functions/_shared/models.ts` (endpoint per mode, duration
+range, resolutions, aspect ratios, reference limits, price), then redeploy `api`. The UI builds its
+menus from that list automatically.
