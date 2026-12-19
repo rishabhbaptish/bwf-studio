@@ -176,6 +176,26 @@
   .add-btn .count { position: absolute; right: -5px; top: -5px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--accent); color: var(--accent-ink);
     font-size: 10.5px; font-weight: 800; display: grid; place-items: center; }
   .add-btn .count:empty { display: none; }
+  .clear-btn { flex: none; width: 34px; height: 34px; margin-top: 3px; border-radius: 10px; color: var(--faint); display: grid; place-items: center; transition: color .15s, background .15s; }
+  .clear-btn:hover { color: var(--danger); background: rgba(255,107,107,.1); }
+  .clear-btn svg { width: 17px; height: 17px; }
+
+  /* In-app confirm box */
+  .confirm-bg { position: fixed; inset: 0; z-index: 95; background: rgba(0,0,0,.66); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 16px; animation: fade .12s; }
+  .confirm { width: 100%; max-width: 380px; background: #19191c; border: 1px solid var(--line-2); border-radius: 18px; padding: 22px; box-shadow: 0 24px 60px rgba(0,0,0,.6); animation: pop .14s ease-out; }
+  .confirm h3 { margin: 0 0 8px; font-size: 17px; letter-spacing: -0.02em; }
+  .confirm p { margin: 0 0 20px; color: var(--muted); font-size: 13.5px; line-height: 1.5; }
+  .confirm .row { display: flex; gap: 8px; justify-content: flex-end; }
+  .btn.danger { background: var(--danger); color: #1a0606; }
+  .btn.danger:hover { filter: brightness(1.08); background: var(--danger); }
+
+  /* Gallery: whose videos (admin) + creator label */
+  .scope { display: inline-flex; background: var(--hover); border-radius: 11px; padding: 3px; margin-right: 10px; }
+  .scope button { height: 28px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; color: var(--muted); }
+  .scope button.active { background: rgba(255,255,255,.13); color: var(--text); }
+  .by { position: absolute; left: 10px; bottom: 10px; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 7px; background: rgba(10,10,12,.62); backdrop-filter: blur(10px); display: inline-flex; align-items: center; gap: 6px; transition: opacity .2s; }
+  .by .av { width: 16px; height: 16px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; font-size: 9px; font-weight: 800; text-transform: uppercase; }
+  .tile:hover .by { opacity: 0; }
   textarea.prompt { flex: 1; min-width: 0; resize: none; background: transparent; border: 0; outline: none; padding: 9px 2px; height: 40px; min-height: 40px; max-height: 168px;
     font-size: 15px; line-height: 22px; overflow-y: auto; scrollbar-width: thin; }
   textarea.prompt::placeholder { color: var(--faint); }
@@ -417,7 +437,10 @@
 
   <main id="viewCreate">
     <div class="gallery-head">
-      <h2>Your videos</h2>
+      <h2 id="galleryTitle">Your videos</h2>
+      <div class="scope hidden" id="scopeSeg" title="Whose videos to show">
+        <button data-scope="mine">Mine</button><button data-scope="all">Everyone</button>
+      </div>
       <button class="chip active" data-filter="all">All</button>
       <button class="chip" data-filter="pending">Generating</button>
       <button class="chip" data-filter="completed">Done</button>
@@ -459,6 +482,7 @@
       <div class="compose-main">
         <button class="add-btn" id="addBtn" title="Add images, videos or audio"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><span class="count" id="addCount"></span></button>
         <textarea class="prompt" id="prompt" rows="1" placeholder="Describe the scene…"></textarea>
+        <button class="clear-btn hidden" id="clearBtn" title="Clear prompt and references"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3"/></svg></button>
       </div>
       <div class="toolbar">
         <div class="tools" id="tools">
@@ -610,6 +634,7 @@
     S.profile = me.profile; S.spent = me.spent; S.models = me.models; S.storage = me.storage;
     if (!S.models.find((m) => m.id === S.settings.model)) S.settings.model = me.default;
     startApp();
+    await loadNames(); renderScope();
     await loadGens();
     subscribe();
     setInterval(poll, 15000); poll();
@@ -618,7 +643,11 @@
   function startApp() {
     $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
     $("#avatarBtn").textContent = (S.profile.display_name || S.user.email || "?")[0];
-    if (S.profile.role === "admin") $("#adminTab").classList.remove("hidden");
+    // Friends see just the studio: no tab bar (only one page) and no budget meter.
+    const admin = S.profile.role === "admin";
+    $("#adminTab").classList.toggle("hidden", !admin);
+    $(".tabs").classList.toggle("hidden", !admin);
+    $("#spend").classList.toggle("hidden", !admin);
     normalizeSettings(); renderComposer(); renderSpend();
     setInterval(tick, 1000);
   }
@@ -672,7 +701,23 @@
   let popEl = null, popAnchor = null;
   function closePop() { if (popEl) { popEl.remove(); popEl = null; popAnchor?.classList.remove("open"); popAnchor = null; } }
   document.addEventListener("pointerdown", (e) => { if (popEl && !popEl.contains(e.target) && !popAnchor?.contains(e.target)) closePop(); }, true);
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closePop(); $(".modal-bg")?.remove(); } });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$(".confirm-bg")) { closePop(); $(".modal-bg")?.remove(); } });
+
+  // In-app confirm box. Resolves true only if the person clicks the confirm button.
+  function confirmDialog({ title, body = "", confirm = "Confirm", danger = false }) {
+    return new Promise((resolve) => {
+      const bg = document.createElement("div");
+      bg.className = "confirm-bg";
+      bg.innerHTML = `<div class="confirm" role="alertdialog" aria-modal="true"><h3>${esc(title)}</h3>${body ? `<p>${esc(body)}</p>` : ""}
+        <div class="row"><button class="btn" data-a="no">Cancel</button><button class="btn ${danger ? "danger" : "accent"}" data-a="yes">${esc(confirm)}</button></div></div>`;
+      const done = (v) => { bg.remove(); document.removeEventListener("keydown", onKey, true); resolve(v); };
+      const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(false); } if (e.key === "Enter") { e.preventDefault(); done(true); } };
+      bg.addEventListener("click", (e) => { if (e.target === bg) return done(false); const a = e.target.closest("[data-a]")?.dataset.a; if (a) done(a === "yes"); });
+      document.addEventListener("keydown", onKey, true);
+      document.body.appendChild(bg);
+      $('[data-a="no"]', bg).focus(); // safe default: Cancel has focus
+    });
+  }
   window.addEventListener("resize", closePop);
 
   function openPop(anchor, el, opts = {}) {
@@ -928,6 +973,18 @@
   promptEl.value = store.get("prompt", "");
   const autosize = () => { promptEl.style.height = "auto"; promptEl.style.height = Math.min(168, Math.max(40, promptEl.scrollHeight)) + "px"; };
   requestAnimationFrame(autosize);
+
+  // Clear prompt + references, after a confirm so a misclick doesn't lose the setup.
+  $("#clearBtn").addEventListener("click", async () => {
+    const n = refCount(), hasText = !!promptEl.value.trim();
+    const what = [hasText && "the prompt", n && `${n} reference${n > 1 ? "s" : ""}`].filter(Boolean).join(" and ");
+    const ok = await confirmDialog({ title: `Clear ${what}?`, body: "Settings like model, duration and quality stay as they are.", confirm: "Clear", danger: true });
+    if (!ok) return;
+    promptEl.value = ""; store.set("prompt", ""); autosize();
+    S.media = { start: null, end: null, refs: [] };
+    renderMedia(); updateHint(); scheduleEstimate();
+    promptEl.focus();
+  });
   promptEl.addEventListener("input", () => { autosize(); store.set("prompt", promptEl.value); updateHint(); });
   promptEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) generate(); });
 
@@ -1117,7 +1174,9 @@
     return null;
   }
 
+  const refCount = () => S.media.refs.length + (S.media.start ? 1 : 0) + (S.media.end ? 1 : 0);
   function updateHint() {
+    $("#clearBtn").classList.toggle("hidden", !promptEl.value.trim() && !refCount());
     const issue = problems();
     $("#genBtn").disabled = !!issue;
     const m = model(); const vs = videoSeconds();
@@ -1178,25 +1237,66 @@
   }
 
   // ================= GALLERY =================
+  // Who made each video. Admins can read everyone's profile; others only their own.
+  S.names = new Map();
+  const isAdmin = () => S.profile?.role === "admin";
+  const showAll = () => S.scope === "all"; // shared gallery: everyone can switch Mine / Everyone
+  const canManage = (g) => g.user_id === S.user?.id || isAdmin(); // save / cancel: owner or admin
+  const nameOf = (uid) => S.names.get(uid) || (uid === S.user?.id ? (S.profile?.display_name || "You") : "Someone");
+  async function loadNames() {
+    if (S.profile) S.names.set(S.profile.id, S.profile.display_name || S.profile.email);
+    if (PREVIEW) { PREVIEW_DATA.people.forEach((p) => S.names.set(p.id, p.display_name || p.email)); return; }
+    // Display names only (no emails or budgets) via a server function everyone can call.
+    const { data, error } = await sb.rpc("display_names");
+    if (error) console.warn("names:", error.message);
+    (data || []).forEach((p) => S.names.set(p.id, p.display_name));
+  }
+
   async function loadGens() {
-    const { data, error } = await sb.from("generations").select("*").eq("user_id", S.user.id).order("created_at", { ascending: false }).limit(120);
+    S.gens.clear(); $("#grid").innerHTML = "";
+    $("#galleryTitle").textContent = showAll() ? "Everyone's videos" : "Your videos";
+    if (PREVIEW) {
+      (S.previewAll || []).filter((g) => showAll() || g.user_id === S.user.id).forEach((g) => S.gens.set(g.id, g));
+      return renderGrid();
+    }
+    let q = sb.from("generations").select("*").order("created_at", { ascending: false }).limit(showAll() ? 200 : 120);
+    if (!showAll()) q = q.eq("user_id", S.user.id);
+    const { data, error } = await q;
     if (error) return toast(error.message, "error");
     data.forEach((g) => S.gens.set(g.id, g));
     await renderGrid();
   }
 
+  let channel = null;
   function subscribe() {
-    sb.channel("my-generations")
-      .on("postgres_changes", { event: "*", schema: "public", table: "generations", filter: `user_id=eq.${S.user.id}` }, (p) => { if (p.new?.id) upsertGen(p.new); })
+    if (PREVIEW) return;
+    if (channel) sb.removeChannel(channel);
+    const opts = { event: "*", schema: "public", table: "generations" };
+    if (!showAll()) opts.filter = `user_id=eq.${S.user.id}`;
+    channel = sb.channel("generations-" + (showAll() ? "all" : "mine"))
+      .on("postgres_changes", opts, (p) => { if (p.new?.id) upsertGen(p.new); })
       .subscribe();
   }
+
+  // Admin: Mine / Everyone
+  S.scope = store.get("scope2", "all"); // default: Everyone
+  function renderScope() {
+    $("#scopeSeg").classList.remove("hidden");
+    $$("#scopeSeg button").forEach((b) => b.classList.toggle("active", b.dataset.scope === (showAll() ? "all" : "mine")));
+  }
+  $("#scopeSeg").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-scope]"); if (!b || b.dataset.scope === S.scope) return;
+    S.scope = b.dataset.scope; store.set("scope2", S.scope);
+    renderScope(); await loadGens(); subscribe();
+  });
 
   function upsertGen(g) {
     if (!g) return;
     const prev = S.gens.get(g.id);
     S.gens.set(g.id, g);
-    if (prev && prev.status !== "completed" && g.status === "completed") toast("Your video is ready", "ok");
-    if (prev && !TERMINAL.includes(prev.status) && (g.status === "failed" || g.status === "nsfw")) {
+    const mine = g.user_id === S.user.id;
+    if (mine && prev && prev.status !== "completed" && g.status === "completed") toast("Your video is ready", "ok");
+    if (mine && prev && !TERMINAL.includes(prev.status) && (g.status === "failed" || g.status === "nsfw")) {
       toast(g.error || "Generation failed", "error");
       api("me").then((me) => { S.spent = me.spent; renderSpend(); }).catch(() => {});
     }
@@ -1286,7 +1386,7 @@
     const el = document.createElement("article");
     el.className = "tile"; el.dataset.id = g.id; el.dataset.sig = cardSig(g);
     const p = g.params || {};
-    const tags = `<div class="tags"><span class="tag accent">${esc(modelLabel(g.model))}</span><span class="tag">${esc(p.resolution || "")}</span><span class="tag">${esc(p.duration || "")}s</span><span class="tag">${money(g.est_cost_usd)}</span></div>`;
+    const tags = `<div class="tags"><span class="tag" title="Created by">by ${esc(nameOf(g.user_id))}</span><span class="tag accent">${esc(modelLabel(g.model))}</span><span class="tag">${esc(p.resolution || "")}</span><span class="tag">${esc(p.duration || "")}s</span><span class="tag">${money(g.est_cost_usd)}</span></div>`;
     let body = "", tools = `<button class="tool" data-act="reuse" title="Reuse settings">${I.reuse}</button>`;
     if (g.status === "completed" && isExpired(g)) {
       body = `<div class="failed-art expired-art"><div class="state">Link expired</div><div>Higgsfield keeps videos ~7 days and this one wasn't saved. Use Reuse to make it again.</div></div>`;
@@ -1302,8 +1402,8 @@
         body += `<span class="badge ${d <= 2 ? "warn" : ""}" title="Higgsfield's link expires ${new Date(g.hf_expires_at).toLocaleString()}">${I.clock}${d ? `Expires in ${d}d` : "Expires today"}</span>`;
       }
       // Anyone can save; only admins can unsave (to manage shared storage).
-      if (!g.kept) tools += `<button class="tool" data-act="keep" title="Save permanently">${I.cloudUp}</button>`;
-      else if (S.profile?.role === "admin") tools += `<button class="tool" data-act="unkeep" title="Remove saved copy (frees storage)">${I.cloudOff}</button>`;
+      if (!g.kept && canManage(g)) tools += `<button class="tool" data-act="keep" title="Save permanently">${I.cloudUp}</button>`;
+      else if (g.kept && isAdmin()) tools += `<button class="tool" data-act="unkeep" title="Remove saved copy (frees storage)">${I.cloudOff}</button>`;
       tools += `<button class="tool" data-act="dl" title="Download">${I.dl}</button>`;
     } else if (["failed", "nsfw", "canceled"].includes(g.status)) {
       const t = g.status === "canceled" ? "Cancelled" : g.status === "nsfw" ? "Blocked by filter" : "Failed";
@@ -1312,9 +1412,11 @@
       const label = g.status === "in_progress" ? "Generating" : g.status === "submitting" ? "Submitting" : "In queue";
       body = `<div class="pending-art"><div class="ring"></div><div class="state">${label}</div><div class="time" data-elapsed="${esc(g.created_at)}">${fmtElapsed(g.created_at)}</div></div>
         <span class="badge"><span class="dot"></span>${esc(modelLabel(g.model))} · ${esc(p.resolution || "")} · ${esc(p.duration || "")}s</span>`;
-      if (g.status === "queued") tools += `<button class="tool" data-act="cancel" title="Cancel (not charged)">${I.stop}</button>`;
+      if (g.status === "queued" && canManage(g)) tools += `<button class="tool" data-act="cancel" title="Cancel (not charged)">${I.stop}</button>`;
     }
-    el.innerHTML = `<div class="frame">${body}</div><div class="tools">${tools}</div>`;
+    // In "Everyone" view, always show who made it (bottom-left; on hover the full details take over).
+    const who = showAll() ? `<span class="by"><span class="av">${esc(nameOf(g.user_id)[0] || "?")}</span>${esc(nameOf(g.user_id))}</span>` : "";
+    el.innerHTML = `<div class="frame">${body}${who}</div><div class="tools">${tools}</div>`;
     const v = $("video", el);
     if (v) {
       el.addEventListener("mouseenter", () => v.play().catch(() => {}));
@@ -1342,9 +1444,20 @@
   }));
 
   async function toggleKeep(g, btn) {
-    if (PREVIEW) return toast("Preview mode: nothing is saved");
     const keep = !g.kept;
-    if (!keep && !confirmInline(btn, "Remove the saved copy?")) return;
+    if (PREVIEW && keep) return toast("Preview mode: nothing is saved");
+    if (!keep) {
+      const exp = g.hf_expires_at ? new Date(g.hf_expires_at).getTime() : 0;
+      const ok = await confirmDialog({
+        title: "Remove the saved copy?",
+        body: exp > Date.now()
+          ? `This frees storage. The video stays playable from Higgsfield for ${daysLeft(g)} more day(s), then it's gone for good.`
+          : "This frees storage. Higgsfield's link has already expired, so the video will be gone for good.",
+        confirm: "Remove", danger: true,
+      });
+      if (!ok) return;
+      if (PREVIEW) return toast("Preview mode: nothing was removed");
+    }
     btn && (btn.disabled = true);
     try {
       if (keep) toast("Saving… large videos can take a few seconds");
@@ -1355,15 +1468,6 @@
       api("me").then((me) => { S.storage = me.storage; }).catch(() => {});
     } catch (e) { toast(e.message, "error"); }
     finally { btn && (btn.disabled = false); }
-  }
-  // Two-step confirm without a browser dialog: first click arms the button, second click confirms.
-  function confirmInline(btn, msg) {
-    if (!btn) return true;
-    if (btn.dataset.armed === "1") return true;
-    btn.dataset.armed = "1"; btn.title = msg + " (click again)";
-    toast(msg + " Click again to confirm.");
-    setTimeout(() => { delete btn.dataset.armed; }, 4000);
-    return false;
   }
 
   async function download(g) {
@@ -1385,13 +1489,14 @@
           <div><small>Duration</small><b>${esc(p.duration)}s</b></div>
           <div><small>Ratio</small><b>${esc(p.aspect_ratio || "Auto")}</b></div>
           <div><small>Cost</small><b>${money(g.est_cost_usd)}</b></div>
+          <div><small>Created by</small><b>${esc(nameOf(g.user_id))}</b></div>
           <div><small>Created</small><b>${timeAgo(g.created_at)}</b></div>
           <div style="grid-column:1/-1"><small>Storage</small><b>${g.kept ? "Saved permanently" : g.hf_expires_at ? `Not saved · Higgsfield link expires in ${daysLeft(g)}d` : "Not saved"}</b></div>
         </div>
         <div style="display:flex;gap:8px;margin-top:auto;flex-wrap:wrap">
           <button class="btn" data-act="reuse" style="flex:1">${I.reuse}Reuse</button>
-          ${!g.kept ? `<button class="btn" data-act="keep" style="flex:1">${I.cloudUp}Save</button>`
-            : S.profile?.role === "admin" ? `<button class="btn" data-act="unkeep" style="flex:1">${I.cloudOff}Unsave</button>` : ""}
+          ${!g.kept && canManage(g) ? `<button class="btn" data-act="keep" style="flex:1">${I.cloudUp}Save</button>`
+            : g.kept && isAdmin() ? `<button class="btn" data-act="unkeep" style="flex:1">${I.cloudOff}Unsave</button>` : ""}
           <button class="btn accent" data-act="dl" style="flex:1 1 100%">${I.dl}Download</button>
         </div>
       </div></div>`;
@@ -1401,7 +1506,7 @@
       const a = e.target.closest("[data-act]")?.dataset.act;
       if (a === "dl") download(g);
       if (a === "reuse") { bg.remove(); reuse(g); }
-      if (a === "keep" || a === "unkeep") { const btn = e.target.closest("[data-act]"); if (a === "keep" || btn.dataset.armed === "1") bg.remove(); toggleKeep(g, btn); }
+      if (a === "keep" || a === "unkeep") { bg.remove(); toggleKeep(g, null); }
     });
   }
 
@@ -1409,7 +1514,10 @@
     const p = g.params || {};
     S.settings = { ...S.settings, model: g.model, mode: g.mode, duration: p.duration, resolution: p.resolution, aspect: p.aspect_ratio || "auto", audio: p.generate_audio !== false, bitrate: p.bitrate_mode || "standard" };
     promptEl.value = g.prompt || ""; store.set("prompt", promptEl.value); autosize();
-    const md = g.media || {};
+    // Reference uploads are private to whoever made the video, so reusing someone else's
+    // video brings back the prompt and settings only.
+    const mine = g.user_id === S.user.id;
+    const md = mine ? (g.media || {}) : {};
     const all = [md.start_image, md.end_image, ...(md.images || []), ...(md.videos || []), ...(md.audios || [])].filter(Boolean);
     const urls = new Map();
     if (all.length && !PREVIEW) {
@@ -1424,7 +1532,8 @@
     await Promise.all(refsOf("video").map(async (r) => { r.seconds = r.previewUrl ? await measure(r.previewUrl, "video") : 0; }));
     commit();
     promptEl.focus();
-    toast("Settings loaded. Tweak and generate.");
+    toast(mine ? "Settings loaded. Tweak and generate."
+      : `Loaded ${nameOf(g.user_id)}'s prompt and settings. Their reference files stay private, so add your own.`);
   }
 
   // ================= ADMIN =================
@@ -1591,9 +1700,10 @@
     S.profile = PREVIEW_DATA.people[0];
     S.models = PREVIEW_DATA.models;
     if (!S.models.find((m) => m.id === S.settings.model)) S.settings.model = "happy-wan";
+    S.previewAll = [];
     gens.forEach((x, i) => {
       const rate = { "480p": 0.05, "720p": 0.1, "1080p": 0.2 }[x.res];
-      S.gens.set("g" + i, {
+      S.previewAll.push({
         id: "g" + i, user_id: x.who, model: "happy-wan", mode: "ref", status: x.status, created_at: ago(x.m),
         prompt: prompts[i % prompts.length], params: { duration: x.dur, resolution: x.res, aspect_ratio: x.ratio, generate_audio: true },
         est_cost_usd: x.status === "failed" ? 0 : rate * x.dur, error: x.error, preview: grads[i % grads.length], media: {},
@@ -1604,7 +1714,8 @@
     S.storage = { used: 1.4 * 1024 ** 3, cap: 9 * 1024 ** 3, autoKeep: true };
     document.body.insertAdjacentHTML("beforeend", '<div class="preview-banner">Preview · sample data</div>');
     startApp();
-    renderGrid();
+    loadNames(); renderScope();
+    loadGens();
   }
 
   boot();

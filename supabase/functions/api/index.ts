@@ -372,12 +372,11 @@ async function unkeep(userId: string, profile: Profile, id: unknown) {
   return { generation: data };
 }
 
-/** Private, time-limited links to play (or download) kept videos. */
-async function keptUrls(userId: string, profile: Profile, ids: unknown, download: boolean) {
+/** Private, time-limited links to play (or download) kept videos. Shared gallery:
+ *  any signed-in, active member can play anyone's saved video. */
+async function keptUrls(_userId: string, _profile: Profile, ids: unknown, download: boolean) {
   if (!Array.isArray(ids) || !ids.length) return { urls: {} };
-  let q = admin.from("generations").select("id,user_id,kept,kept_key").in("id", ids.slice(0, 60).map(String)).eq("kept", true);
-  if (profile.role !== "admin") q = q.eq("user_id", userId);
-  const { data } = await q;
+  const { data } = await admin.from("generations").select("id,user_id,kept,kept_key").in("id", ids.slice(0, 60).map(String)).eq("kept", true);
   const urls: Record<string, string> = {};
   for (const g of data ?? []) {
     if (g.kept_key) urls[g.id] = await r2SignedUrl(g.kept_key, 3600, download ? `video-${String(g.id).slice(0, 8)}.mp4` : undefined);
