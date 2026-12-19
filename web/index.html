@@ -331,6 +331,10 @@
   .stat .l { color: var(--muted); font-size: 12.5px; font-weight: 500; }
   .setup-card { display: grid; grid-template-columns: 1fr auto; gap: 12px 16px; align-items: center; background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 16px 18px; margin-bottom: 14px; }
   .setup-card .l { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .bal-v { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .bal-v.low { color: var(--warn); }
+  .bal-form { grid-column: 1 / -1; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .bal-form .budget-input { width: 120px; }
   .setup-results { grid-column: 1 / -1; display: grid; gap: 6px; }
   .setup-results:empty { display: none; }
   .setup-row { display: flex; gap: 10px; align-items: baseline; font-size: 13px; padding: 9px 12px; border-radius: 10px; background: var(--hover); }
@@ -431,6 +435,15 @@
       <div><b>Setup check</b><div class="l">Tests the Higgsfield key and saved-video storage. Free: nothing is generated.</div></div>
       <button class="btn" id="healthBtn">Check setup</button>
       <div class="setup-results" id="healthOut"></div>
+    </div>
+    <div class="setup-card">
+      <div><b>Higgsfield API balance</b><div class="l" id="balSub">Loading…</div></div>
+      <div style="display:flex;gap:10px;align-items:center"><span class="bal-v" id="balV">—</span><button class="btn" id="balEdit">Update</button></div>
+      <form class="bal-form hidden" id="balForm">
+        <span class="l">Balance shown in the Higgsfield console right now ($)</span>
+        <input class="budget-input" id="balInput" type="number" step="0.01" min="0" placeholder="e.g. 15.00" required>
+        <button class="btn accent">Save</button>
+      </form>
     </div>
     <div class="stats" id="adminStats"></div>
     <h3 class="section-title">People</h3>
@@ -1426,6 +1439,38 @@
       <div class="l" style="font-size:11.5px">${note}</div></div>`;
   }
 
+  // Higgsfield balance: the API can't report it, so the admin enters it once and the
+  // server subtracts Higgsfield's real usage since then.
+  function renderBalance(b) {
+    const v = $("#balV"), sub = $("#balSub");
+    const last30 = b.spent30d != null ? ` · Higgsfield spend, last 30 days: ${money(b.spent30d)}` : "";
+    if (!b.set) {
+      v.textContent = "—"; v.classList.remove("low");
+      sub.textContent = "Not set. Click Update and enter the balance from the Higgsfield console" + last30;
+      $("#balEdit").textContent = "Set balance";
+      return;
+    }
+    v.textContent = "≈ " + money(b.remaining);
+    v.classList.toggle("low", b.remaining < 3);
+    sub.textContent = `${money(b.entered)} entered ${timeAgo(b.enteredAt)}, minus ${money(b.usedSince)} used since (Higgsfield's usage report, may lag a few minutes)` + last30;
+    $("#balEdit").textContent = "Update";
+  }
+  async function loadBalance() {
+    if (PREVIEW) return renderBalance({ set: true, entered: 15, enteredAt: new Date(Date.now() - 2 * 864e5).toISOString(), usedSince: 4.35, remaining: 10.65, spent30d: 5.15 });
+    try { renderBalance(await api("balance")); }
+    catch (e) { $("#balSub").textContent = "Couldn't load: " + e.message; }
+  }
+  $("#balEdit").addEventListener("click", () => { $("#balForm").classList.toggle("hidden"); $("#balInput").focus(); });
+  $("#balForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (PREVIEW) return toast("Preview mode");
+    try {
+      renderBalance(await api("set_balance", { usd: Number($("#balInput").value) }));
+      $("#balForm").classList.add("hidden"); $("#balInput").value = "";
+      toast("Balance saved", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+
   $("#healthBtn").addEventListener("click", async () => {
     const btn = $("#healthBtn"), out = $("#healthOut");
     if (PREVIEW) { out.innerHTML = '<div class="setup-row"><span>Preview mode: nothing is checked.</span></div>'; return; }
@@ -1440,6 +1485,7 @@
   });
 
   async function loadAdmin() {
+    loadBalance();
     if (!PREVIEW) api("me").then((me) => { S.storage = me.storage; }).catch(() => {});
     let people, gens;
     if (PREVIEW) { people = PREVIEW_DATA.people; gens = [...S.gens.values()]; }

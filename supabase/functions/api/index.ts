@@ -53,6 +53,16 @@ Deno.serve(async (req) => {
       case "health":
         if (profile.role !== "admin") throw new HttpError(403, "Admins only");
         return json(await health());
+      case "balance":
+        if (profile.role !== "admin") throw new HttpError(403, "Admins only");
+        return json(await balance());
+      case "set_balance": {
+        if (profile.role !== "admin") throw new HttpError(403, "Admins only");
+        const usd = Number(body.usd);
+        if (!Number.isFinite(usd) || usd < 0 || usd > 1e6) throw new HttpError(400, "Enter the balance in dollars, e.g. 15 or 42.50");
+        await admin.from("app_settings").upsert({ id: 1, hf_balance_usd: usd, hf_balance_set_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+        return json(await balance());
+      }
       case "estimate":
         return json(await estimate(body));
       case "generate":
@@ -279,6 +289,44 @@ async function cancel(userId: string, profile: Profile, id: unknown) {
     })
     .eq("id", g.id).select().single();
   return { generation: data };
+}
+
+// ---------- Higgsfield balance tracker (Admin tab) ----------
+// The API has no balance endpoint. GET /models/usage reports real spend (USD) for completed
+// generations, max 31 days per query, so: remaining = balance the admin entered − usage since then.
+async function hfSpend(from: Date, to: Date): Promise<number> {
+  let total = 0;
+  const DAY = 864e5;
+  for (let start = from.getTime(); start < to.getTime(); start += 30 * DAY) {
+    const end = Math.min(start + 30 * DAY, to.getTime());
+    for (let page = 1; page <= 20; page++) {
+      const q = new URLSearchParams({
+        start: new Date(start).toISOString(), end: new Date(end).toISOString(),
+        timeframe: "day", bound_to_timeframe: "false", page: String(page), limit: "100",
+      });
+      const r = await hf(`models/usage?${q}`);
+      for (const b of r.time_series ?? []) for (const x of b.results ?? []) total += Number(x.cost) || 0;
+      if (!r.total || page * 100 >= Number(r.total)) break;
+    }
+  }
+  return Math.round(total * 100) / 100;
+}
+
+async function balance() {
+  const { data: s } = await admin.from("app_settings").select("*").eq("id", 1).maybeSingle();
+  const now = new Date();
+  const last30 = await hfSpend(new Date(now.getTime() - 30 * 864e5), now).catch(() => null);
+  if (s?.hf_balance_usd == null || !s.hf_balance_set_at) return { set: false, spent30d: last30 };
+  const since = new Date(s.hf_balance_set_at);
+  const used = await hfSpend(since, now);
+  return {
+    set: true,
+    entered: Number(s.hf_balance_usd),
+    enteredAt: s.hf_balance_set_at,
+    usedSince: used,
+    remaining: Math.round((Number(s.hf_balance_usd) - used) * 100) / 100,
+    spent30d: last30,
+  };
 }
 
 // ---------- setup check (Admin tab) ----------
