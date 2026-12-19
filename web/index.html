@@ -94,10 +94,12 @@
   .chip.active { color: var(--text); background: var(--hover-2); }
   .chip .n { color: var(--faint); margin-left: 4px; font-variant-numeric: tabular-nums; }
 
-  .grid { columns: 4 300px; column-gap: 12px; }
-  .tile { break-inside: avoid; margin-bottom: 12px; position: relative; border-radius: var(--r-md); overflow: hidden; background: var(--surface); isolation: isolate; }
+  /* Uniform grid: every card is the same 16:9 size, whatever the video's shape or status. */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+  .tile { position: relative; border-radius: var(--r-md); overflow: hidden; background: var(--surface); isolation: isolate; }
   .tile .frame { position: relative; aspect-ratio: 16/9; background: #000; }
-  .tile video, .tile .poster { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tile video, .tile .poster { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+  .tile .poster { object-fit: cover; }
   .tile.done { cursor: zoom-in; }
   .tile .shade { position: absolute; inset: 0; background: linear-gradient(to top, rgba(0,0,0,.82) 0%, rgba(0,0,0,.2) 38%, transparent 60%); opacity: 0; transition: opacity .2s; pointer-events: none; }
   .tile .info { position: absolute; left: 0; right: 0; bottom: 0; padding: 12px 14px; opacity: 0; transform: translateY(6px); transition: opacity .2s, transform .2s; pointer-events: none; }
@@ -378,8 +380,7 @@
     .gallery-head::-webkit-scrollbar { display: none; }
     .gallery-head h2 { font-size: 17px; margin-right: 6px; flex: none; }
     .chip { flex: none; }
-    .grid { columns: 2 150px; column-gap: 8px; }
-    .tile { margin-bottom: 8px; }
+    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     .viewer { grid-template-columns: 1fr; overflow: auto; }
     .viewer .side { border-left: 0; border-top: 1px solid var(--line); }
   }
@@ -1300,9 +1301,9 @@
         const d = daysLeft(g);
         body += `<span class="badge ${d <= 2 ? "warn" : ""}" title="Higgsfield's link expires ${new Date(g.hf_expires_at).toLocaleString()}">${I.clock}${d ? `Expires in ${d}d` : "Expires today"}</span>`;
       }
-      tools += g.kept
-        ? `<button class="tool" data-act="unkeep" title="Remove saved copy (frees storage)">${I.cloudOff}</button>`
-        : `<button class="tool" data-act="keep" title="Save permanently">${I.cloudUp}</button>`;
+      // Anyone can save; only admins can unsave (to manage shared storage).
+      if (!g.kept) tools += `<button class="tool" data-act="keep" title="Save permanently">${I.cloudUp}</button>`;
+      else if (S.profile?.role === "admin") tools += `<button class="tool" data-act="unkeep" title="Remove saved copy (frees storage)">${I.cloudOff}</button>`;
       tools += `<button class="tool" data-act="dl" title="Download">${I.dl}</button>`;
     } else if (["failed", "nsfw", "canceled"].includes(g.status)) {
       const t = g.status === "canceled" ? "Cancelled" : g.status === "nsfw" ? "Blocked by filter" : "Failed";
@@ -1313,10 +1314,9 @@
         <span class="badge"><span class="dot"></span>${esc(modelLabel(g.model))} · ${esc(p.resolution || "")} · ${esc(p.duration || "")}s</span>`;
       if (g.status === "queued") tools += `<button class="tool" data-act="cancel" title="Cancel (not charged)">${I.stop}</button>`;
     }
-    el.innerHTML = `<div class="frame" style="aspect-ratio:${ratioOf(g)}">${body}</div><div class="tools">${tools}</div>`;
+    el.innerHTML = `<div class="frame">${body}</div><div class="tools">${tools}</div>`;
     const v = $("video", el);
     if (v) {
-      v.addEventListener("loadedmetadata", () => { if (v.videoWidth) $(".frame", el).style.aspectRatio = `${v.videoWidth}/${v.videoHeight}`; });
       el.addEventListener("mouseenter", () => v.play().catch(() => {}));
       el.addEventListener("mouseleave", () => { v.pause(); });
     }
@@ -1390,7 +1390,8 @@
         </div>
         <div style="display:flex;gap:8px;margin-top:auto;flex-wrap:wrap">
           <button class="btn" data-act="reuse" style="flex:1">${I.reuse}Reuse</button>
-          <button class="btn" data-act="${g.kept ? "unkeep" : "keep"}" style="flex:1">${g.kept ? I.cloudOff + "Unsave" : I.cloudUp + "Save"}</button>
+          ${!g.kept ? `<button class="btn" data-act="keep" style="flex:1">${I.cloudUp}Save</button>`
+            : S.profile?.role === "admin" ? `<button class="btn" data-act="unkeep" style="flex:1">${I.cloudOff}Unsave</button>` : ""}
           <button class="btn accent" data-act="dl" style="flex:1 1 100%">${I.dl}Download</button>
         </div>
       </div></div>`;

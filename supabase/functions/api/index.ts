@@ -47,6 +47,7 @@ Deno.serve(async (req) => {
       case "keep":
         return json({ generation: await keepVideo(admin, await ownedGeneration(user.id, profile, body.id)) });
       case "unkeep":
+        if (profile.role !== "admin") throw new HttpError(403, "Only the admin can remove saved videos");
         return json(await unkeep(user.id, profile, body.id));
       case "urls":
         return json(await keptUrls(user.id, profile, body.ids, body.download === true));
